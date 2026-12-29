@@ -1,0 +1,158 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Trip planner</title>
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+<style>
+:root{--ink:#17324d;--bg:#fff;--soft:#eef3f6;--line:#cbd6de;--hot:#c23b22}
+@media(prefers-color-scheme:dark){:root{--ink:#e4edf4;--bg:#101a24;--soft:#1a2835;--line:#344757;--hot:#ff8a70;color-scheme:dark}}
+*{box-sizing:border-box}html,body{height:100%;margin:0}body{display:flex;flex-direction:column;font:14px/1.45 "Zen Kaku Gothic New",system-ui,sans-serif;color:var(--ink);background:var(--bg)}
+header{display:flex;gap:6px;flex-wrap:wrap;padding:8px;border-bottom:3px solid var(--ink)}
+button,select,input{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:4px;padding:5px 8px;max-width:100%}button{cursor:pointer}
+main{flex:1;display:grid;grid-template-columns:280px 1fr 350px;min-height:0}
+section{overflow:auto;padding:8px;min-width:0}#map{padding:0}
+.row{display:flex;gap:4px;flex-wrap:wrap;align-items:center;margin:4px 0}.p{padding:7px 0;border-bottom:1px solid var(--line)}
+.day h3{margin:14px 0 4px;font-size:15px}
+.stop{position:relative;margin-left:6px;padding:4px 0 10px 16px;border-left:4px solid var(--c)}
+.stop:before{content:"";position:absolute;left:-9px;top:8px;width:10px;height:10px;background:var(--bg);border:2px solid var(--ink);border-radius:50%}
+.stop input[type=number]{width:62px}small{opacity:.75}.warn{color:var(--hot)}nav{display:none}
+dialog{color:var(--ink);background:var(--bg);border:2px solid var(--ink);border-radius:8px;width:min(440px,94vw)}
+@media(max-width:850px){main{grid-template-columns:1fr}main>*{display:none}body[data-v=list] #list,body[data-v=map] #map,body[data-v=trip] #trip{display:block}nav{display:flex}nav button{flex:1;padding:12px}}
+</style></head><body data-v="list">
+<header><select id="tripSel" aria-label="Trip"></select><button id="imp">Import map</button><button id="exp">Export backup</button><button id="res">Restore backup</button><button id="set">Settings</button><input type="file" id="file" hidden></header>
+<main><section id="list"><input id="q" placeholder="Search places" style="width:100%"><div class="row"><select id="cat" aria-label="Category"></select><select id="tag" aria-label="Tag"></select></div><div id="near" class="row"></div><div id="places"></div></section>
+<section id="map"></section><section id="trip"></section></main>
+<nav><button data-v="list">Places</button><button data-v="map">Map</button><button data-v="trip">My trip</button></nav>
+<dialog id="dlg"><h3>Settings</h3><p>Google Maps API key, saved only in this browser.</p><input id="key" type="password" style="width:100%" autocomplete="off">
+<p><label>Directions for this trip <select id="routing"><option value="google">Google times</option><option value="naver">Korea: Naver Map, manual times</option></select></label></p>
+<p><small>Enable Maps JavaScript API and Routes API. Restrict the key to your site and set daily quotas.</small></p>
+<div class="row"><button id="save">Save and reload</button><button id="forget">Remove key</button><button id="delTrip">Delete this trip</button><button onclick="dlg.close()">Close</button></div></dialog>
+<script>
+const $=i=>document.getElementById(i),esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const COL=['#c23b22','#1673b8','#25834b','#a45cb5','#c77700','#00838a'];
+let S={trips:[],cur:0},near=null,radius=800,show=-1,map,marks=[],path,times={},mode='';
+try{S=JSON.parse(localStorage.tp)||S}catch(e){}
+const T=()=>S.trips[S.cur],persist=()=>{try{localStorage.tp=JSON.stringify(S)}catch(e){alert('Browser storage is full or blocked. Export a backup now.')}};
+const key=()=>{try{return localStorage.tpKey||''}catch(e){return''}};
+const km=(a,b)=>{const r=Math.PI/180,x=(b.lng-a.lng)*r*Math.cos((a.lat+b.lat)*r/2),y=(b.lat-a.lat)*r;return Math.hypot(x,y)*6371};
+const opts=(a,v,all)=>`<option value="">${all}</option>`+a.map(x=>`<option ${x==v?'selected':''}>${esc(x)}</option>`).join('');
+
+async function importMap(f){
+ let text;
+ if(/\.kmz$/i.test(f.name)){const z=await JSZip.loadAsync(f),k=z.file(/\.kml$/i)[0];if(!k)throw Error('No KML inside this KMZ');text=await k.async('string')}else text=await f.text();
+ const x=new DOMParser().parseFromString(text,'text/xml'),places=[];
+ const g=(e,n)=>e.getElementsByTagName(n)[0]?.textContent.trim()||'';
+ for(const p of x.getElementsByTagName('Placemark')){
+  const [lng,lat]=g(p,'coordinates').split(/\s+/)[0].split(',').map(Number);if(!isFinite(lat)||!isFinite(lng))continue;
+  const par=p.parentElement,full=g(p,'name'),m=full.match(/^\[(.+?)\]\s*(.*)$/);
+  const d=new DOMParser().parseFromString(g(p,'description').replace(/<br\s*\/?>/gi,' '),'text/html').body.textContent.replace(/https?:\S+/g,'').split('Photo')[0].trim().slice(0,220);
+  places.push({n:m?m[2]:full,t:m?m[1]:'',c:par.tagName=='Folder'?g(par,'name'):'Places',lat,lng,d});
+ }
+ if(!places.length)throw Error('No places with coordinates found');
+ S.trips.push({name:f.name.replace(/\.km[lz]$/i,''),places,routing:'google',days:[{name:'Unscheduled',stops:[]},newDay(1)]});
+ S.cur=S.trips.length-1;reset();
+}
+function newDay(n){return{name:'Day '+n,date:'',start:'09:00',stops:[]}}
+function reset(){near=null;show=-1;$('q').value='';$('cat').value=$('tag').value='';persist();render(true)}
+
+function filtered(){
+ const t=T(),q=$('q').value.toLowerCase(),c=$('cat').value,g=$('tag').value,o=t.places[near];
+ let a=t.places.map((p,i)=>({p,i,d:o?km(o,p):0})).filter(({p,d})=>(!c||p.c==c)&&(!g||p.t==g)&&(!q||(p.n+p.t+p.d).toLowerCase().includes(q))&&(!o||d*1000<=radius));
+ return o?a.sort((a,b)=>a.d-b.d):a;
+}
+const dayOpts=sel=>T().days.map((d,i)=>`<option value="${i}" ${i==sel?'selected':''}>${esc(d.name)}</option>`).join('');
+let target=1;
+function renderList(){
+ const t=T();if(!t){$('places').innerHTML='<p>Import a KMZ or KML map to start.</p>';return}
+ const u=k=>[...new Set(t.places.map(p=>p[k]).filter(Boolean))].sort();
+ $('cat').innerHTML=opts(u('c'),$('cat').value,'All categories');$('tag').innerHTML=opts(u('t'),$('tag').value,'All tags');
+ $('near').innerHTML=near!=null?`Near <b>${esc(t.places[near].n)}</b><select id="rad">${[500,800,1500,3000].map(r=>`<option value="${r}" ${r==radius?'selected':''}>${r} m</option>`).join('')}</select><button data-a="clear">Clear</button>`:'';
+ const a=filtered();
+ $('places').innerHTML=`<div class="row">Add to <select id="target">${dayOpts(target)}</select><small>${a.length} places</small></div>`+a.map(({p,i,d})=>`<div class="p"><b>${p.t?'['+esc(p.t)+'] ':''}${esc(p.n)}</b><br><small>${esc(p.c)}${near!=null?', '+Math.round(d*1000)+' m':''}</small><div class="row"><button data-a="add" data-i="${i}">Add</button><button data-a="near" data-i="${i}">Nearby</button><button data-a="see" data-i="${i}">Details</button></div></div>`).join('');
+}
+const hm=m=>String(Math.floor(m/60)%24).padStart(2,'0')+':'+String(Math.round(m%60)).padStart(2,'0')+(m>=1440?' (+1 day)':'');
+const link=(a,b)=>T().routing=='naver'?`https://map.naver.com/p/search/${encodeURIComponent(b.n)}`:`https://www.google.com/maps/dir/?api=1&origin=${a.lat},${a.lng}&destination=${b.lat},${b.lng}&travelmode=transit`;
+const legKey=(a,b,m)=>[a.lat,a.lng,b.lat,b.lng,m].join();
+function renderTrip(){
+ const t=T();if(!t){$('trip').innerHTML='';return}
+ $('trip').innerHTML=`<div class="row"><button data-a="newday">Add day</button><button data-a="show" data-d="-1">Show all days</button></div>`+t.days.map((d,di)=>{
+  const u=!di;let clock=d.start?d.start.split(':').reduce((h,m)=>h*60+ +m):540,unknown=false;
+  return`<div class="day" data-d="${di}" style="--c:${u?'var(--line)':COL[(di-1)%6]}"><h3>${esc(d.name)} <small>${d.stops.length} stops</small></h3>${u?'':`<div class="row"><input type="date" data-f="date" value="${esc(d.date)}" aria-label="Date"><input type="time" data-f="start" value="${esc(d.start)}" aria-label="Start time"></div><div class="row"><button data-a="show">On map</button><button data-a="times">Get times</button><button data-a="ren">Rename</button><button data-a="dup">Duplicate</button><button data-a="dayup">Move earlier</button><button data-a="delday">Delete</button></div>`}`+d.stops.map((s,si)=>{
+   const p=t.places[s.p];let leg='';
+   if(!u&&si){const a=t.places[d.stops[si-1].p],r=times[legKey(a,p,s.mode)],min=s.min!==''&&s.min!=null?+s.min:r?.min;
+    if(min==null)unknown=true;else clock+=min;
+    leg=`<div class="row"><select data-f="mode" data-s="${si}"><option value="WALKING">Walk</option><option value="DRIVING" ${s.mode=='DRIVING'?'selected':''}>Drive</option><option value="TRANSIT" ${s.mode=='TRANSIT'?'selected':''}>Train/bus</option></select><input type="number" min="0" data-f="min" data-s="${si}" value="${esc(s.min)}" placeholder="${r?r.min:'min'}" aria-label="Travel minutes"><a href="${link(a,p)}" target="_blank" rel="noopener">${t.routing=='naver'?'Naver':'Directions'}</a></div><small>${km(a,p).toFixed(1)} km straight line${r?`, Google: ${r.min} min, ${r.km} km`:''}</small>`}
+   const at=clock;if(!u)clock+=+s.stay;
+   return`<div class="stop" draggable="true" data-s="${si}">${leg}<div><b>${u?'':(unknown?'<span class="warn" title="Some travel times are missing">~</span>':'')+hm(at)+' '}${esc(p.n)}</b></div><div class="row">${u?'':`stay <input type="number" min="0" step="15" data-f="stay" data-s="${si}" value="${esc(s.stay)}">`}<button data-a="up" data-s="${si}" aria-label="Move up">↑</button><button data-a="down" data-s="${si}" aria-label="Move down">↓</button><select data-f="move" data-s="${si}" aria-label="Move to day">${dayOpts(di)}</select><button data-a="rm" data-s="${si}">Remove</button></div></div>`}).join('')+(unknown?'<small class="warn">~ times exclude travel legs with no minutes yet.</small>':'')+'</div>'}).join('');
+}
+function draw(fit){
+ if(!map||!window.google)return;marks.forEach(m=>m.setMap(null));marks=[];path?.forEach(l=>l.setMap(null));path=[];
+ const t=T();if(!t)return;const b=new google.maps.LatLngBounds();
+ const pin=(p,color,label,z)=>{const m=new google.maps.Marker({map,position:p,title:p.n,zIndex:z,label:label?{text:label,color:'#fff'}:null,icon:{path:0,scale:label?12:6,fillColor:color,fillOpacity:1,strokeColor:'#fff',strokeWeight:1.5}});m.addListener('click',()=>info(p));marks.push(m)};
+ const cats=[...new Set(t.places.map(p=>p.c))];
+ filtered().forEach(({p})=>{pin(p,COL[cats.indexOf(p.c)%6],'',1);b.extend(p)});
+ const route=new google.maps.LatLngBounds();
+ t.days.forEach((d,i)=>{if(!i||(show>0&&show!=i))return;const pts=d.stops.map(s=>t.places[s.p]);pts.forEach((p,j)=>{pin(p,COL[(i-1)%6],String(j+1),9);route.extend(p)});path.push(new google.maps.Polyline({map,path:pts,strokeColor:COL[(i-1)%6],strokeOpacity:.7}))});
+ if(fit){const x=show>0&&!route.isEmpty()?route:b;if(!x.isEmpty())map.fitBounds(x)}
+}
+let win;
+function info(p){
+ const i=T().places.indexOf(p),el=document.createElement('div');el.style.cssText='color:#17324d;max-width:240px';
+ el.innerHTML=`<b>${esc(p.n)}</b><p>${esc(p.d)}</p><button>Add to selected day</button> <button>Nearby</button>`;
+ const [a,n]=el.querySelectorAll('button');a.onclick=()=>add(i);n.onclick=()=>showNear(i);
+ win??=new google.maps.InfoWindow();win.setContent(el);win.setPosition(p);win.open(map);
+}
+function add(i){const d=T().days[target]||T().days[0];d.stops.push({p:i,stay:60,mode:'WALKING',min:''});persist();renderTrip();draw()}
+function showNear(i){near=i;$('cat').value='Food & Cafés';if(!T().places.some(p=>p.c=='Food & Cafés'))$('cat').value='';document.body.dataset.v='list';render(true)}
+function render(fit){const t=T();if(t&&target>=t.days.length)target=0;$('tripSel').innerHTML=S.trips.map((x,i)=>`<option value="${i}" ${i==S.cur?'selected':''}>${esc(x.name)}</option>`).join('')||'<option>No trips yet</option>';renderList();renderTrip();draw(fit)}
+async function getTimes(d){
+ if(T().routing=='naver')return alert('This trip uses Naver Map. Open each leg and type the minutes.');
+ if(!map)return alert('Add a working API key in Settings first.');
+ const {Route}=await google.maps.importLibrary('routes');let fail=0;
+ for(let j=1;j<d.stops.length;j++){
+  const s=d.stops[j],a=T().places[d.stops[j-1].p],b=T().places[s.p],k=legKey(a,b,s.mode);
+  if(s.mode=='TRANSIT'||times[k])continue;
+  try{const {routes}=await Route.computeRoutes({origin:{lat:a.lat,lng:a.lng},destination:{lat:b.lat,lng:b.lng},travelMode:s.mode,fields:['durationMillis','distanceMeters']});
+   if(!routes?.length)throw 0;times[k]={min:Math.ceil(routes[0].durationMillis/60000),km:(routes[0].distanceMeters/1000).toFixed(1)}}catch(e){console.error(e);fail++}
+ }
+ renderTrip();if(fail)alert(fail+' legs had no route. Check that Routes API is enabled and your quota, or type minutes.');
+}
+$('list').onclick=e=>{const {a,i}=e.target.dataset;if(a=='add')add(+i);if(a=='near')showNear(+i);if(a=='clear'){near=null;$('cat').value='';render()}if(a=='see'){const p=T().places[i];if(map){document.body.dataset.v='map';map.setCenter(p);map.setZoom(17);info(p)}else alert(p.n+'\n\n'+p.d)}};
+$('list').onchange=e=>{const x=e.target;if(x.id=='target')target=+x.value;else{if(x.id=='rad')radius=+x.value;renderList();draw(true)}};
+$('q').oninput=()=>{renderList();draw()};
+$('trip').onclick=e=>{
+ const {a,s}=e.target.dataset;if(!a)return;const days=T().days,di=+(e.target.closest('.day')?.dataset.d??-1),d=days[di],j=+s;
+ if(a=='newday')days.push(newDay(days.length));
+ if(a=='show'){show=di;document.body.dataset.v='map';return draw(true)}
+ if(a=='times')return getTimes(d);
+ if(a=='ren')d.name=prompt('Day name',d.name)||d.name;
+ if(a=='dup')days.push({...structuredClone(d),name:d.name+' copy'});
+ if(a=='dayup'&&di>1)days.splice(di-1,0,...days.splice(di,1));
+ if(a=='delday'&&confirm('Delete '+d.name+' and its stops?'))days.splice(di,1);
+ if(a=='rm')d.stops.splice(j,1);
+ if(a=='up'&&j)d.stops.splice(j-1,0,...d.stops.splice(j,1));
+ if(a=='down')d.stops.splice(j+1,0,...d.stops.splice(j,1));
+ persist();render();
+};
+$('trip').onchange=e=>{const {f,s}=e.target.dataset;if(!f)return;const d=T().days[e.target.closest('.day').dataset.d],v=e.target.value;
+ if(f=='move')T().days[v].stops.push(...d.stops.splice(s,1));else if(s==null)d[f]=v;else{d.stops[s][f]=v;if(f=='mode')d.stops[s].min=''}persist();renderTrip();draw()};
+let drag;
+$('trip').ondragstart=e=>{const x=e.target.closest('.stop');if(x)drag=[+x.closest('.day').dataset.d,+x.dataset.s]};
+$('trip').ondragover=e=>e.preventDefault();
+$('trip').ondrop=e=>{e.preventDefault();const day=e.target.closest('.day');if(!day||!drag)return;const to=T().days[day.dataset.d],x=e.target.closest('.stop'),[m]=T().days[drag[0]].stops.splice(drag[1],1);to.stops.splice(x?+x.dataset.s:to.stops.length,0,m);drag=null;persist();render()};
+document.querySelector('nav').onclick=e=>{if(e.target.dataset.v){document.body.dataset.v=e.target.dataset.v;draw()}};
+$('tripSel').onchange=e=>{S.cur=+e.target.value;reset()};
+let restoring=false;
+$('imp').onclick=()=>{restoring=false;$('file').accept='';$('file').click()};
+$('res').onclick=()=>{restoring=true;$('file').click()};
+$('file').onchange=async e=>{const f=e.target.files[0];if(!f)return;try{
+ if(restoring){const x=JSON.parse(await f.text());if(!x.places||!x.days)throw Error('Not a trip backup');S.trips.push(x);S.cur=S.trips.length-1;reset()}else await importMap(f)
+}catch(err){alert('Could not load that file: '+err.message)}e.target.value=''};
+$('exp').onclick=()=>{if(!T())return;const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(T())],{type:'application/json'}));a.download=T().name+'-trip.json';a.click()};
+const dlg=$('dlg');
+$('set').onclick=()=>{$('key').value=key();$('routing').value=T()?.routing||'google';dlg.showModal()};
+$('save').onclick=()=>{try{localStorage.tpKey=$('key').value.trim()}catch(e){}if(T())T().routing=$('routing').value;persist();location.reload()};
+$('forget').onclick=()=>{try{delete localStorage.tpKey}catch(e){}location.reload()};
+$('delTrip').onclick=()=>{if(T()&&confirm('Delete '+T().name+'?')){S.trips.splice(S.cur,1);S.cur=0;dlg.close();reset()}};
+window.gm_authFailure=()=>alert('Google rejected the API key. Check the key, billing, enabled APIs and website restriction in Settings.');
+window.initMap=()=>{map=new google.maps.Map($('map'),{center:{lat:35,lng:135.6},zoom:10});draw(true)};
+render();
+if(key()){const s=document.createElement('script');s.src='https://maps.googleapis.com/maps/api/js?loading=async&callback=initMap&key='+encodeURIComponent(key());s.onerror=()=>$('map').textContent='Google Maps did not load. Check your connection.';document.head.append(s)}else $('map').innerHTML='<p style="padding:16px">Add your Google Maps API key in Settings to see the map. The list and day planner work without it.</p>';
+</script></body></html>
