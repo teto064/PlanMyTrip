@@ -1,0 +1,9 @@
+# Exclude folder contents but keep the folders themselves in git.
+# The !.gitignore negation re-includes only each folder's own .gitignore,
+# so the directory stays tracked while everything in it is ignored.
+
+test\ maps/*
+!test\ maps/.gitignore
+
+old_versions/*
+!old_versions/.gitignore
